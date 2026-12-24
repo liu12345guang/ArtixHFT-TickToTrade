@@ -1,63 +1,54 @@
-# ArtixHFT-TickToTrade
+# ArtixHFT-TickToTrade (v1.1)
 
-**Ultra-Low-Latency Gigabit Ethernet ITCH Market-Data Parser + O(1) Hardware Limit Order Book + 5-Rule Pre-Trade Risk Firewall + Wire-Speed OUCH/UDP Order Engine**  
-Target FPGA: **Alientek DaVinci (正点原子达芬奇) — Xilinx Artix-7 `XC7A35T-2FGG484I` (125 MHz GMII/RGMII)**
+**Ultra-Low-Latency Gigabit Ethernet ITCH Market-Data Parser + O(1) Hardware Limit Order Book + 5-Rule Pre-Trade Risk Firewall + Wire-Speed OUCH/UDP Order Engine + Artix-7 IDDR/ODDR RGMII PHY Bridge**  
+Target FPGA: **Alientek DaVinci (正点原子达芬奇) — Xilinx Artix-7 `XC7A35T-2FGG484I` + Realtek `RTL8211E` 1000BASE-T**
 
-[![CI](https://img.shields.io/badge/Verilator_5.006_+_cocotb_1.9.2-3%2F3_PASS-brightgreen)]()
-[![Latency](https://img.shields.io/badge/Wire--to--Wire_Tick--to--Trade-6_cycles_(48_ns_@_125_MHz)-blue)]()
-[![Target](https://img.shields.io/badge/FPGA-XC7A35T--2FGG484I-orange)]()
+[![CI](https://img.shields.io/badge/Verilator_5.006_+_cocotb_1.9.2-4%2F4_PASS-brightgreen)]()
+[![Latency](https://img.shields.io/badge/Core_Tick--to--Trade-6_cycles_(48_ns_@_125_MHz)-blue)]()
+[![PHY](https://img.shields.io/badge/PHY-RTL8211E_IDDR%2FODDR_RGMII-orange)]()
 
 ## Architecture Overview
 
-`ArtixHFT-TickToTrade` is an end-to-end synthesizable SystemVerilog **FPGA Low-Latency Trading & SmartNIC Acceleration** engine. It eliminates OS kernel networking, PCIe DMA, and software order-book traversal by executing the complete **Tick-to-Trade** loop directly in deterministic hardware pipelines at Gigabit Ethernet line rate (`125 MHz`, `8 ns/byte`).
+`ArtixHFT-TickToTrade` executes the full **RGMII RX → Preamble Strip → Cut-Through ITCH Parse → O(1) Order Book → 1-Cycle Strategy & Risk Firewall → Wire-Speed OUCH + CRC-32 TX → Preamble Prepend → RGMII TX** loop in a single 125 MHz synchronous clock domain (`eth_rxc`), eliminating OS networking, PCIe DMA, and async-FIFO CDC latency.
 
 ```mermaid
 flowchart LR
-    RX["GMII/RGMII RX\n(8b @ 125 MHz)"] --> PARSER["Cut-Through ITCH Parser\n(Eth/IPv4/UDP + 'A'/'E'/'X'\n0-Buffer Decode)"]
-    PARSER -->|"itch_event_t\n(1 cycle)"| BOOK["O(1) Hardware Order Book\n(1024-Entry Order Store\n+ 64-Tick Bid/Ask Bank\n+ 1-Cycle Priority-Tree BBO)"]
-    BOOK -->|"bbo_update_t\n(2 cycles)"| STRAT["Strategy & 5-Rule Risk Firewall\n(Spread/Imbalance Trigger\n+ Kill-Switch/Fat-Finger/\nPosCap/Collar/RateLimit)"]
-    STRAT -->|"order_req_t\n(1 cycle)"| TX["Wire-Speed OUCH TX MAC\n(Eth/IPv4 Live Checksum\n+ UDP + OUCH 'O'\n+ IEEE 802.3 CRC-32)"]
-    TX --> WIRE["GMII/RGMII TX\n(64B Frame + 12B IFG)"]
+    PHY_RX["RTL8211E RGMII RX\n(4b DDR @ 125 MHz)"] --> BRIDGE["IDDR/ODDR RGMII Bridge\n+ 10ms PHY Reset"]
+    BRIDGE --> PRE["IEEE 802.3 Preamble\n7x 0x55 + 0xD5 Framer"]
+    PRE --> PARSER["Cut-Through ITCH Parser\n(Eth/IPv4/UDP + 'A'/'E'/'X')"]
+    PARSER --> BOOK["O(1) Hardware Order Book\n(1024 Order Store +\n64-Tick Priority-Tree BBO)"]
+    BOOK --> STRAT["Strategy & 5-Rule Risk\n(Kill-Switch / Fat-Finger /\nPosCap / Collar / RateLimit)"]
+    STRAT --> TX["OUCH/UDP TX MAC\n(Live IPv4 CSUM +\nIEEE 802.3 CRC-32)"]
+    TX --> PRE
+    PRE --> BRIDGE
+    BRIDGE --> PHY_TX["RTL8211E RGMII TX\n(4b DDR @ 125 MHz)"]
 ```
 
-## Key Engineering Highlights
-
-1. **Zero-Buffer Cut-Through Ethernet/IPv4/UDP/ITCH Parser (`rtl/net/eth_udp_itch_parser.sv`)**
-   - Parses Ethernet II (`0x0800`), IPv4 (`IHL=5`, `Proto=0x11`), UDP destination port filter, Symbol ID filter, and NASDAQ ITCH-style binary messages (`'A'` Add Order, `'E'` Execute, `'X'` Cancel) on-the-fly without buffering the full frame.
-   - Emits `itch_event_t` on the exact clock cycle the final payload byte arrives on the wire, stamping `cycle_cnt_i` for cycle-accurate latency profiling.
-2. **Deterministic O(1) Hardware Limit Order Book (`rtl/book/hardware_order_book.sv`)**
-   - **BRAM-Friendly 1024-Entry Order Store** paired with a 1024-bit packed valid bitmap (`order_valid_q`) so single-cycle reset/clear never breaks Vivado BRAM inference.
-   - **64-Tick Bid/Ask Aggregated Quantity Bank + 1-Cycle Binary Priority-Encoder BBO Tree**: even when the top-of-book price level is completely wiped out by a Cancel (`'X'`) or Execute (`'E'`), the true next-best Bid/Ask level is recovered deterministically in **1 clock cycle** with zero pipeline bubbles.
-3. **1-Cycle Strategy Trigger + 5-Rule Hardware Pre-Trade Risk Firewall (`rtl/strat/strategy_risk_engine.sv`)**
-   - Evaluates threshold crossing and `4:1` top-of-book order-book imbalance in a single clock cycle.
-   - Enforces 5 mandatory exchange compliance / SEC Rule 15c3-5 hardware checks before any packet reaches the TX wire:
-     - **Bit 0 — Hardware Kill-Switch** (`kill_switch_i`)
-     - **Bit 1 — Fat-Finger Quantity Cap** (`qty == 0 || qty > cfg_max_order_qty_i`)
-     - **Bit 2 — Real-Time Net Position Cap** (`|net_pos + signed_qty| > cfg_max_position_i`)
-     - **Bit 3 — Price Collar** (`price < cfg_min_price_i || price > cfg_max_price_i`)
-     - **Bit 4 — Order Rate Limiter** (hardware cooldown throttle `cfg_min_gap_cycles_i`)
-4. **Wire-Speed OUCH/UDP Order Packetizer + IEEE 802.3 CRC-32 (`rtl/net/eth_udp_ouch_tx.sv`, `crc32_eth.sv`)**
-   - Generates a standards-compliant 64-byte Ethernet II frame with live RFC 1071 IPv4 header checksum, UDP header, OUCH Enter-Order (`'O'`) payload, single-cycle reflected IEEE 802.3 CRC-32 FCS (`0xEDB88320`), and 12-byte Inter-Frame Gap (IFG).
+## What's New in `v1.1`
+- **Xilinx Artix-7 `IDDR`/`ODDR` RGMII Bridge (`rtl/phy/rgmii_to_gmii_bridge.sv`)**: Native `IDDR` (`SAME_EDGE_PIPELINED`) + `ODDR` (`SAME_EDGE`) + `BUFG` under `` `ifdef SYNTHESIS ``, cycle-accurate dual-edge behavioral DDR model in simulation, plus `>= 10 ms` `eth_rst_no` hardware reset timer for `RTL8211E`.
+- **IEEE 802.3 Preamble & SFD Framer (`rtl/phy/eth_preamble_framer.sv`)**: Cut-through `0xD5` SFD stripping on RX and automatic `7× 0x55 + 0xD5` prepending on TX (standards-compliant 72-byte physical wire frames).
+- **DaVinci Board Top (`rtl/top/artixhft_davinci_top.sv`) & XDC (`constraints/davinci_xc7a35t_rgmii.xdc`)**: Physical active-low Kill-Switch button (`key_kill_ni`), 4 status LEDs, full 125 MHz center-aligned RGMII DDR `set_input_delay` / `set_output_delay` constraints, and pin-binding template.
+- **PC Host Live Benchmark (`host/hft_live_bench.py`)**: Sends real ITCH UDP packets to the FPGA, captures OUCH `'O'` responses on UDP port 7000, reports `min/p50/p99/max` RTT, and includes a `--self-test` loopback verifier.
 
 ## Verified Simulation Results (Verilator 5.006 + cocotb 1.9.2)
 
-All 7 SystemVerilog RTL modules pass strict Verilator `-Wall` lint with **0 Errors, 0 Warnings**, and 3/3 `cocotb` verification suites pass:
+All 10 SystemVerilog RTL modules pass Verilator `-Wall` lint with **0 Errors, 0 Warnings**, and **4/4** `cocotb` suites pass:
 
 | Test Suite | Target DUT | Verified Coverage & Metrics | Status |
 | :--- | :--- | :--- | :---: |
-| `test_itch_parser` | `eth_udp_itch_parser` | Cut-through decode of ITCH `'A'`/`'E'`/`'X'` frames + filtering of wrong UDP port, TCP (`proto=6`), and wrong symbol ID (3 valid, 3 filtered drops) | **PASS** |
-| `test_order_book` | `hardware_order_book` | Directed top-of-book wipeout & instant next-best BBO recovery + 120 randomized Add/Execute/Cancel ops (126 total) bit-exact vs Python golden `RefOrderBook` | **PASS** |
-| `test_tick_to_trade_e2e` | `artixhft_top` | Full wire-to-wire RX→TX flow: RFC 1071 IPv4 checksum & IEEE 802.3 CRC-32 verified vs `zlib.crc32`; all 5 Risk Firewall rules verified (`Orders=2, RiskRejects=4`); **Measured Tick-to-Trade Latency = `6 cycles` (`48 ns @ 125 MHz`)** | **PASS** |
+| `test_itch_parser` | `eth_udp_itch_parser` | Cut-through ITCH `'A'`/`'E'`/`'X'` decode + wrong port / TCP / wrong symbol filtering | **PASS** |
+| `test_order_book` | `hardware_order_book` | Top-of-book wipeout recovery + 120 randomized Add/Exec/Cancel ops bit-exact vs `RefOrderBook` | **PASS** |
+| `test_tick_to_trade_e2e` | `artixhft_top` | RFC 1071 IPv4 CSUM + `zlib.crc32` FCS + 5-rule Risk Firewall; **Core Latency = `6 cycles` (`48 ns @ 125 MHz`)** | **PASS** |
+| `test_rgmii_board_e2e` | `artixhft_davinci_top` | Real 4-bit DDR RGMII RX/TX waveforms, `eth_rst_no` release, 72B wire frame (`7×0x55+0xD5` + 64B Eth + CRC-32), physical `key_kill_ni` button & LEDs | **PASS** |
 
-## Quick Start
+## Quick Start (Simulation & PC Live Bring-Up)
 
 ```bash
-# 1. Run Verilator strict lint (0 errors, 0 warnings)
-make lint
+# 1. Lint + 4/4 Verilator/cocotb simulations + host script self-test
+make all
 
-# 2. Run all 3 Verilator + cocotb verification suites
-make sim
-
-# 3. Run Vivado 125 MHz Non-Project Mode build (requires Vivado)
-make bitstream
+# 2. Live PC <-> DaVinci Gigabit Ethernet test (after flashing bitstream)
+sudo ip addr add 192.168.1.10/24 dev eth0
+sudo arp -s 192.168.1.100 00:11:22:33:44:55
+python3 host/hft_live_bench.py --fpga-ip 192.168.1.100 --count 5
 ```

@@ -1,26 +1,20 @@
-# ArtixHFT-TickToTrade — Project Progress & Roadmap
+# ArtixHFT-TickToTrade — Project Progress
 
-## Current Milestone: `v1.0` (Completed & Verified)
+## Current Milestone: `v1.1` (Completed & Verified)
 
-### Completed Modules
-- [x] `rtl/pkg/hft_pkg.sv` — ITCH/OUCH protocol constants, structs, and 5-rule Risk bitmasks
-- [x] `rtl/net/crc32_eth.sv` — Single-cycle 8-bit reflected IEEE 802.3 Ethernet CRC-32 (`0xEDB88320`)
-- [x] `rtl/net/eth_udp_itch_parser.sv` — Cut-through zero-buffer Ethernet/IPv4/UDP/ITCH (`'A'/'E'/'X'`) parser
-- [x] `rtl/book/hardware_order_book.sv` — BRAM-friendly 1024-entry Order Store + 64-tick Bid/Ask arrays + 1-cycle priority-encoder BBO finder
-- [x] `rtl/strat/strategy_risk_engine.sv` — 1-cycle spread/imbalance strategy + 5-rule Pre-Trade Risk Firewall
-- [x] `rtl/net/eth_udp_ouch_tx.sv` — Wire-speed 64B Ethernet/IPv4/UDP/OUCH serializer with live IPv4 checksum + CRC-32 + 12B IFG
-- [x] `rtl/top/artixhft_top.sv` — Full Tick-to-Trade pipeline + cycle-accurate latency profiler (`last`/`min`/`max`)
-- [x] `tb/pkt_utils.py` + 3 cocotb testbenches + `tb/run_all_sims.py`
-- [x] `scripts/vivado/build_bitstream.tcl` (125 MHz timing gate) + `Makefile` + `.github/workflows/ci.yml`
+### Completed in `v1.0`
+- [x] Core GMII Tick-to-Trade pipeline (`eth_udp_itch_parser`, `hardware_order_book`, `strategy_risk_engine`, `eth_udp_ouch_tx`, `crc32_eth`, `artixhft_top`)
+- [x] Verified `6 cycles` (`48 ns @ 125 MHz`) core wire-to-wire Tick-to-Trade latency + 5-rule Pre-Trade Risk Firewall
 
-### Verification Sign-Off
-- Verilator 5.006 strict lint (`-Wall`): **0 Errors, 0 Warnings**
-- `cocotb 1.9.2` + Verilator 5.006 regression: **3/3 PASS**
-  - `test_itch_parser`: PASS (3 valid ITCH `'A'/'E'/'X'`, 3 filtered drops)
-  - `test_order_book`: PASS (126 ops including BBO wipeout recovery, 100% match vs Python `RefOrderBook`)
-  - `test_tick_to_trade_e2e`: PASS (RFC 1071 IPv4 checksum + `zlib.crc32` FCS bit-exact, all 5 Risk Firewall rules verified, **Wire-to-Wire Latency = 6 cycles / 48 ns @ 125 MHz**)
+### Completed in `v1.1`
+- [x] `rtl/phy/rgmii_to_gmii_bridge.sv` — Artix-7 `IDDR`/`ODDR`/`BUFG` RGMII bridge + `>= 10 ms` `RTL8211E` reset timer
+- [x] `rtl/phy/eth_preamble_framer.sv` — Cut-through SFD strip on RX + 8-byte `7×0x55+0xD5` prepend on TX
+- [x] `rtl/top/artixhft_davinci_top.sv` — DaVinci board top with physical Kill-Switch (`key_kill_ni`) and 4 status LEDs
+- [x] `constraints/davinci_xc7a35t_rgmii.xdc` — 125 MHz center-aligned RGMII DDR timing, `IOSTANDARD LVCMOS33`, `SLEW FAST`, QSPI x4 config
+- [x] `tb/test_rgmii_board_e2e/test_rgmii_board_e2e.py` — 4-bit DDR RGMII + 72B wire frame + CRC-32 + Kill-Switch verification
+- [x] `host/hft_live_bench.py` — PC Gigabit Ethernet ITCH sender + OUCH receiver + RTT percentile profiler (`--self-test` verified)
 
-## Planned `v1.1` DaVinci Board Bring-Up (Next Phase)
-- [ ] Wrap `artixhft_top` with Artix-7 `IDDR`/`ODDR` RGMII-to-GMII bridge (`RTL8211E` PHY on Alientek DaVinci).
-- [ ] Add AXI-Lite / UART CSR controller to tune strategy thresholds, risk caps, and read live latency histograms from a host Python script.
-- [ ] Loopback benchmark on PC ↔ DaVinci Gigabit Ethernet using Python `scapy` / raw sockets to capture real OUCH response frames in Wireshark.
+### Verification Sign-Off (`v1.1`)
+- Verilator 5.006 strict lint (`artixhft_davinci_top`): **0 Errors, 0 Warnings**
+- Verilator + cocotb regression: **4/4 PASS**
+- PC host benchmark loopback self-test: **5/5 OUCH frames PASS**
