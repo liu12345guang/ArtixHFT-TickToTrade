@@ -1,0 +1,22 @@
+name: ArtixHFT-TickToTrade CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  lint-and-sim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Verilator & cocotb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator build-essential python3-pip
+          pip3 install cocotb==1.9.2 pytest
+      - name: Run Verilator Strict Lint
+        run: make lint
+      - name: Run Verilator + cocotb Regression (3/3 Suites)
+        run: python3 tb/run_all_sims.py
